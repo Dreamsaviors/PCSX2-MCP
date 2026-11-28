@@ -7,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DebugServerClient } from './debug-server-client.js';
 import { defaultPorts, tcpPort } from './ports.js';
 
+export const supportedDiscExtensions = new Set(['.iso', '.chd', '.bin', '.cso', '.zso', '.gz', '.mdf', '.nrg']);
+
 async function portOccupied(port: number) {
   return new Promise<boolean>((resolve, reject) => {
     const socket = createConnection({ host: '127.0.0.1', port });
@@ -37,19 +39,60 @@ export async function validateElf(filename: string) {
   } finally { await file.close(); }
 }
 
+export async function validateDiscImage(filename: string) {
+  const ext = path.extname(filename).toLowerCase();
+  if (!supportedDiscExtensions.has(ext)) {
+    throw new Error(`Unsupported disc image extension "${ext || '(none)'}"; expected one of ${[...supportedDiscExtensions].join(', ')}`);
+  }
+  const stat = await fs.stat(filename);
+  if (!stat.isFile() || stat.size <= 0) throw new Error('Disc image must be a non-empty regular file');
+  return { disc_extension: ext, disc_size: stat.size };
+}
+
+export interface LaunchOptions {
+  executable: string;
+  elf?: string;
+  iso?: string;
+  portable?: boolean;
+  nogui?: boolean;
+  stateSlot?: number;
+  stateFile?: string;
+  debugPort?: number;
+  dataDirectory?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 export class EmulatorLauncher {
   private child?: ChildProcess;
   private client?: DebugServerClient;
   private busy = false;
 
-  async launch(options: { executable: string; elf: string; portable?: boolean; debugPort?: number; dataDirectory?: string; timeoutMs?: number; signal?: AbortSignal }) {
+  async launch(options: LaunchOptions) {
     if (this.busy || this.child) throw new Error('This MCP already owns a running or starting emulator');
     this.busy = true;
     try {
-      if (!path.isAbsolute(options.executable) || !path.isAbsolute(options.elf)) throw new Error('Executable and ELF paths must be absolute');
-      if (/[\x00-\x1f]/.test(options.executable + options.elf)) throw new Error('Paths cannot contain control characters');
+      if (Boolean(options.elf) === Boolean(options.iso)) {
+        throw new Error('Provide exactly one of elf or iso');
+      }
+      const targetPath = (options.elf ?? options.iso)!;
+      if (!path.isAbsolute(options.executable) || !path.isAbsolute(targetPath)) {
+        throw new Error('Executable and target (ELF/ISO) paths must be absolute');
+      }
+      if (/[\x00-\x1f]/.test(options.executable + targetPath)) throw new Error('Paths cannot contain control characters');
+      if (options.stateSlot !== undefined && options.stateFile !== undefined) {
+        throw new Error('Provide at most one of state_slot or state_file');
+      }
+      if (options.stateFile !== undefined) {
+        if (!path.isAbsolute(options.stateFile) || /[\x00-\x1f]/.test(options.stateFile)) {
+          throw new Error('state_file must be an absolute path without control characters');
+        }
+        if (!(await fs.stat(options.stateFile)).isFile()) throw new Error('state_file must be an existing file');
+      }
       if (!(await fs.stat(options.executable)).isFile()) throw new Error('PCSX2 executable must be a file');
-      const identity = await validateElf(options.elf);
+      const identity = options.elf
+        ? { kind: 'elf' as const, ...(await validateElf(options.elf)) }
+        : { kind: 'iso' as const, ...(await validateDiscImage(options.iso!)) };
       const debugPort = tcpPort.parse(options.debugPort ?? defaultPorts().debug);
       let dataDirectory: string | undefined;
       if (options.dataDirectory !== undefined) {
@@ -59,10 +102,22 @@ export class EmulatorLauncher {
       }
       options.signal?.throwIfAborted();
       if (await portOccupied(debugPort)) throw new Error(`Debug port ${debugPort} is occupied. Attach with pcsx2_connect instead.`);
-      const args = [...(options.portable === false ? [] : ['-portable']), '-nogui', '-fastboot', options.elf];
+      const args = [
+        ...(options.portable === false ? [] : ['-portable']),
+        ...(options.nogui === false ? [] : ['-nogui']),
+        '-fastboot',
+        ...(options.stateSlot !== undefined ? ['-state', String(options.stateSlot)] : []),
+        ...(options.stateFile !== undefined ? ['-statefile', options.stateFile] : []),
+        targetPath,
+      ];
       const env: NodeJS.ProcessEnv = { ...process.env, PCSX2_DEBUG_PORT: String(debugPort) };
       if (dataDirectory) env.PCSX2_MCP_DATA_DIR = dataDirectory;
-      const child = spawn(options.executable, args, { cwd: path.dirname(options.executable), env, windowsHide: true, stdio: 'ignore' });
+      const child = spawn(options.executable, args, {
+        cwd: path.dirname(options.executable),
+        env,
+        windowsHide: options.nogui !== false,
+        stdio: 'ignore',
+      });
       this.child = child;
       // A launched game survives a clean MCP/Codex restart; reconnect afterward.
       child.unref();
@@ -87,7 +142,18 @@ export class EmulatorLauncher {
             if (capabilities.debug_port !== debugPort) throw new Error('DebugServer does not confirm the requested port; rebuild the native patch');
             if (dataDirectory && (!capabilities.data_directory || path.normalize(await fs.realpath(capabilities.data_directory)) !== path.normalize(dataDirectory))) throw new Error('DebugServer data directory does not match the requested instance; rebuild the native patch');
             this.client = candidate;
-            return { client: candidate, result: { pid: child.pid, executable: options.executable, elf: options.elf, debug_port: debugPort, data_directory: capabilities.data_directory, ...identity, capabilities } };
+            return {
+              client: candidate,
+              result: {
+                pid: child.pid,
+                executable: options.executable,
+                ...(options.elf ? { elf: options.elf } : { iso: options.iso }),
+                debug_port: debugPort,
+                data_directory: capabilities.data_directory,
+                ...identity,
+                capabilities,
+              },
+            };
           } catch (error) {
             candidate.disconnect();
             if (!/ECONNREFUSED|connection closed/i.test(error instanceof Error ? error.message : String(error))) throw error;

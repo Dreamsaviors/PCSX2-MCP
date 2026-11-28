@@ -1,0 +1,247 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag to publish (e.g. v2.9.147-mcp.1). Leave blank to upload workflow artifact only.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  POWERSHELL_TELEMETRY_OPTOUT: 1
+
+jobs:
+  build_deps:
+    name: Build & Cache PCSX2 Windows Dependencies
+    runs-on: windows-2025
+    timeout-minutes: 180
+    outputs:
+      pcsx2_tag: ${{ steps.pin.outputs.tag }}
+      deps_cache_key: ${{ steps.cache-key.outputs.key }}
+    steps:
+      - name: Checkout PCSX2-MCP
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read pinned PCSX2 revision
+        id: pin
+        shell: pwsh
+        run: |
+          $pin = Get-Content tools/upstream.json -Raw | ConvertFrom-Json
+          "tag=$($pin.tag)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "revision=$($pin.revision)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Checkout upstream PCSX2
+        uses: actions/checkout@v4
+        with:
+          repository: PCSX2/pcsx2
+          ref: ${{ steps.pin.outputs.tag }}
+          path: pcsx2-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Compute dependency cache key
+        id: cache-key
+        shell: pwsh
+        run: |
+          $batHash = (Get-FileHash pcsx2-src/.github/workflows/scripts/windows/build-dependencies.bat -Algorithm SHA256).Hash.Substring(0, 16)
+          $key = "windows-2025-x64-deps-${{ steps.pin.outputs.tag }}-rel-$batHash"
+          "key=$key" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Restore cached dependencies
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: pcsx2-src/deps
+          key: ${{ steps.cache-key.outputs.key }}
+
+      - name: Build PCSX2 Windows dependencies (Release only)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        shell: cmd
+        env:
+          DEBUG: 0
+        run: |
+          call pcsx2-src\.github\workflows\scripts\windows\build-dependencies.bat < NUL || exit /b 1
+
+  build_release:
+    name: Build Patched PCSX2 + MCP Server (Win64)
+    needs: build_deps
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Checkout PCSX2-MCP
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: pcsx2-mcp-server/package-lock.json
+
+      - name: Checkout upstream PCSX2
+        uses: actions/checkout@v4
+        with:
+          repository: PCSX2/pcsx2
+          ref: ${{ needs.build_deps.outputs.pcsx2_tag }}
+          path: pcsx2-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Restore cached dependencies
+        uses: actions/cache@v4
+        with:
+          path: pcsx2-src/deps
+          key: ${{ needs.build_deps.outputs.deps_cache_key }}
+          fail-on-cache-miss: true
+
+      - name: Apply DebugServer & Qt UI MCP patch
+        shell: pwsh
+        run: |
+          python tools/apply-debug-server.py pcsx2-src
+
+      - name: Download PCSX2 GameDB patches (optional)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force -Path pcsx2-src/bin/resources | Out-Null
+          curl.exe -sSL -o pcsx2-src/bin/resources/patches.zip "https://github.com/PCSX2/pcsx2_patches/releases/latest/download/patches.zip"
+
+      - name: Configure & Build PCSX2 (CMake + Ninja + MSVC)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -version "[17, 19)" -latest -property installationPath`) do set "VSINSTPATH=%%i"
+          if not defined VSINSTPATH (
+            echo Visual Studio installation not found
+            exit /b 1
+          )
+          call "%VSINSTPATH%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S pcsx2-src -B pcsx2-src\build -G Ninja ^
+            "-DCMAKE_PREFIX_PATH=%CD%\pcsx2-src\deps" ^
+            -DQT_BUILD=ON ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF ^
+            -DDISABLE_ADVANCE_SIMD=ON ^
+            -DENABLE_TESTS=OFF || exit /b 1
+          cmake --build pcsx2-src\build --config Release || exit /b 1
+          cmake --install pcsx2-src\build --config Release || exit /b 1
+
+      - name: Install verified Qt6Network & FFmpeg capture DLLs
+        shell: pwsh
+        run: |
+          $binDir = (Resolve-Path pcsx2-src/bin).Path
+          $depsDir = (Resolve-Path pcsx2-src/deps).Path
+          python tools/install-ui-runtime.py $binDir "$depsDir\bin"
+          python tools/install-capture-runtime.py $binDir --from-build-deps $depsDir --cache "$PWD\capture-runtime-cache"
+
+      - name: Build MCP Server
+        shell: pwsh
+        working-directory: pcsx2-mcp-server
+        run: |
+          npm ci
+          npm run build
+          npm prune --omit=dev
+
+      - name: Package Win64 Release Bundle
+        id: package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.release_tag }}"
+          if (-not $tag -and "${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          }
+          $ver = if ($tag) { $tag } else { "${{ needs.build_deps.outputs.pcsx2_tag }}-dev" }
+          $bundleName = "PCSX2-MCP-$ver-win64"
+          $stageRoot = Join-Path $PWD "dist-stage"
+          $bundleDir = Join-Path $stageRoot $bundleName
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+
+          # Copy PCSX2 runtime (excluding bulky debug/import files)
+          Copy-Item -Path "pcsx2-src/bin/*" -Destination $bundleDir -Recurse -Force
+          Get-ChildItem -Path $bundleDir -Recurse -File | Where-Object {
+            $_.Extension -in @('.pdb', '.lib', '.exp', '.ilk', '.iobj', '.ipdb', '.bsc')
+          } | Remove-Item -Force
+          Remove-Item -Path (Join-Path $bundleDir "resources/fonts/Twemoji*") -Force -ErrorAction SilentlyContinue
+
+          # Copy built MCP server + production node_modules
+          $mcpOut = Join-Path $bundleDir "pcsx2-mcp-server"
+          New-Item -ItemType Directory -Force -Path $mcpOut | Out-Null
+          Copy-Item -Path "pcsx2-mcp-server/dist" -Destination $mcpOut -Recurse -Force
+          Copy-Item -Path "pcsx2-mcp-server/node_modules" -Destination $mcpOut -Recurse -Force
+          Copy-Item -Path "pcsx2-mcp-server/package.json" -Destination $mcpOut -Force
+
+          # GPL-3.0 compliance: bundle patch source + integration script + pin
+          $srcOut = Join-Path $bundleDir "source"
+          New-Item -ItemType Directory -Force -Path $srcOut | Out-Null
+          Copy-Item -Path "pcsx2-plugin/*" -Destination $srcOut -Recurse -Force
+          Copy-Item -Path "tools/apply-debug-server.py" -Destination $srcOut -Force
+          Copy-Item -Path "tools/upstream.json" -Destination $srcOut -Force
+
+          # Helper & docs
+          Copy-Item -Path "setup-mcp.bat", "README.md", "LICENSE" -Destination $bundleDir -Force
+
+          if (-not (Test-Path (Join-Path $bundleDir "pcsx2-qt.exe"))) {
+            throw "pcsx2-qt.exe missing from staged bundle"
+          }
+          if (-not (Test-Path (Join-Path $bundleDir "Qt6Network.dll"))) {
+            throw "Qt6Network.dll missing from staged bundle"
+          }
+
+          $zipPath = Join-Path $PWD "$bundleName.zip"
+          & "C:\Program Files\7-Zip\7z.exe" a -tzip -mx=5 $zipPath $bundleDir
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip packaging failed" }
+
+          $sha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$sha  $bundleName.zip" | Set-Content -Path "$zipPath.sha256" -Encoding ASCII
+
+          "bundle_name=$bundleName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha_path=$zipPath.sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.bundle_name }}
+          path: |
+            ${{ steps.package.outputs.zip_path }}
+            ${{ steps.package.outputs.sha_path }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.package.outputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.package.outputs.release_tag }}"
+          $zip = "${{ steps.package.outputs.zip_path }}"
+          $sha = "${{ steps.package.outputs.sha_path }}"
+          $notes = @(
+            "Pre-built **PCSX2 ${{ needs.build_deps.outputs.pcsx2_tag }}** with the full MCP DebugServer + Qt UI + GS Screenshot + DualShock2 input automation patch, bundled with the compiled ``pcsx2-mcp-server`` (including retail ISO/CHD launch and Shift-JIS / EUC-JP / UTF-8 text search tools).",
+            "",
+            "## Quick Start",
+            "1. Extract ``${{ steps.package.outputs.bundle_name }}.zip``",
+            "2. Run ``setup-mcp.bat`` (requires Node.js >= 18)",
+            "3. Place your PS2 BIOS in ``bios/`` and launch ``pcsx2-qt.exe`` (or boot via ``pcsx2_launch`` with ``iso``)"
+          ) -join "`n"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip $sha --clobber
+          } else {
+            gh release create $tag $zip $sha --title "PCSX2-MCP $tag (Windows x64)" --notes $notes
+          }

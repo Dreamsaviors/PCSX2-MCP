@@ -21,11 +21,34 @@ export function registerAutomationTools(server: McpServer, getClient: () => Debu
     return client;
   }
 
-  server.tool('pcsx2_launch', 'Launch the patched PCSX2 with a homebrew ELF and connect automatically. Requires absolute local executable/ELF paths and a configured BIOS. Refuses an occupied debug port. Returns ELF SHA256/entry and verifies the native process ID. DebugServer readiness does not mean the game is ready.',
-    { executable: z.string().min(1), elf: z.string().min(1), portable: z.boolean().default(true), debug_port: tcpPort.default(defaultPorts().debug), data_directory: z.string().min(1).optional().describe('Existing absolute data directory containing a configured inis/PCSX2.ini; isolates settings and outputs'), timeout_ms: timeout },
-    ({ executable, elf, portable, debug_port, data_directory, timeout_ms }, extra) => run(async () => {
+  server.tool('pcsx2_launch', 'Launch the patched PCSX2 with a PS2 disc image (ISO/CHD/BIN/CSO/ZSO/GZ/MDF/NRG) or homebrew ELF and connect automatically. Provide exactly one of iso or elf (absolute paths) and a configured BIOS. Optionally load a save state slot/file on boot or show the Qt GUI (nogui=false). Refuses an occupied debug port.',
+    {
+      executable: z.string().min(1),
+      elf: z.string().min(1).optional().describe('Absolute path to a 32-bit little-endian MIPS ELF'),
+      iso: z.string().min(1).optional().describe('Absolute path to a PS2 disc image (.iso, .chd, .bin, .cso, .zso, .gz, .mdf, .nrg)'),
+      portable: z.boolean().default(true),
+      nogui: z.boolean().default(true).describe('Hide Qt main window (-nogui); set false to keep the PCSX2 GUI visible'),
+      state_slot: z.number().int().min(0).max(9).optional().describe('Optional save state slot (0-9) to load on boot'),
+      state_file: z.string().min(1).optional().describe('Optional absolute path to a .p2s save state file to load on boot'),
+      debug_port: tcpPort.default(defaultPorts().debug),
+      data_directory: z.string().min(1).optional().describe('Existing absolute data directory containing a configured inis/PCSX2.ini; isolates settings and outputs'),
+      timeout_ms: timeout,
+    },
+    ({ executable, elf, iso, portable, nogui, state_slot, state_file, debug_port, data_directory, timeout_ms }, extra) => run(async () => {
       if (getClient()?.isConnected()) throw new Error('Already connected to an emulator; disconnect/stop it before launching another');
-      const launched = await launcher.launch({ executable, elf, portable, debugPort: debug_port, dataDirectory: data_directory, timeoutMs: timeout_ms, signal: extra.signal });
+      const launched = await launcher.launch({
+        executable,
+        elf,
+        iso,
+        portable,
+        nogui,
+        stateSlot: state_slot,
+        stateFile: state_file,
+        debugPort: debug_port,
+        dataDirectory: data_directory,
+        timeoutMs: timeout_ms,
+        signal: extra.signal,
+      });
       setClient(launched.client);
       return { content: [text(launched.result)] };
     }));

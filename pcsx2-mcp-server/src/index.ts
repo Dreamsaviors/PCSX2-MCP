@@ -42,6 +42,7 @@ import { registerStateTools } from './state-tools.js';
 import { registerInputMovieTools } from './input-movie-tools.js';
 import { registerProjectDiagnosticTools } from './project-diagnostic-tools.js';
 import { registerVisualTools } from './visual-tools.js';
+import { decodeNullTerminated, encodeSearchText, supportedTextEncodings } from './text-encoding.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -251,19 +252,18 @@ server.tool('pcsx2_write_memory', 'Write hex data to PS2 memory. USE WITH CAUTIO
 // ==========================================================
 //  TOOL: pcsx2_read_string  
 // ==========================================================
-server.tool('pcsx2_read_string', 'Read null-terminated string from PS2 memory.',
-  { address: z.string(), max_length: z.number().default(256) },
-  async ({ address, max_length }) => {
+server.tool('pcsx2_read_string', 'Read null-terminated string from PS2 memory. Supports ascii, utf-8, shift-jis, euc-jp, and utf-16le.',
+  { address: z.string(), max_length: z.number().min(1).max(4096).default(256), encoding: z.enum(supportedTextEncodings).default('ascii') },
+  async ({ address, max_length, encoding }) => {
     try {
-      if (hasDebug()) {
+      if (encoding === 'ascii' && hasDebug()) {
         const str = await debugServer!.readString(address, max_length);
         return { content: [{ type: 'text' as const, text: `"${str}" (${str.length} chars)` }] };
       }
       const addr = parseAddr(address);
       const data = await readMem(addr, max_length);
-      const idx = data.indexOf(0);
-      const str = data.subarray(0, idx >= 0 ? idx : data.length).toString('ascii');
-      return { content: [{ type: 'text' as const, text: `"${str}" (${str.length} chars)` }] };
+      const str = decodeNullTerminated(data, encoding);
+      return { content: [{ type: 'text' as const, text: `"${str}" (${str.length} chars, ${encoding})` }] };
     } catch (e: any) { return { content: [{ type: 'text' as const, text: `Error: ${e.message}` }], isError: true }; }
   }
 );
@@ -459,6 +459,43 @@ server.tool('pcsx2_find_pattern', 'Search PS2 memory for a hex pattern. Use ?? f
       }
       if (results.length === 0) return { content: [{ type: 'text' as const, text: `No matches for "${pattern}"` }] };
       return { content: [{ type: 'text' as const, text: `${results.length} match(es):\n${results.map(a => '0x' + a.toString(16).padStart(8, '0')).join('\n')}` }] };
+    } catch (e: any) { return { content: [{ type: 'text' as const, text: `Error: ${e.message}` }], isError: true }; }
+  }
+);
+
+// ==========================================================
+//  TOOL: pcsx2_find_text
+// ==========================================================
+server.tool('pcsx2_find_text', 'Search PS2 memory for an encoded text string (shift-jis, euc-jp, utf-8, utf-16le, ascii). Useful for locating dialogue and UI strings during translation debugging.',
+  {
+    text: z.string().min(1),
+    encoding: z.enum(supportedTextEncodings).default('shift-jis'),
+    start: z.string().default('0x00100000'),
+    end: z.string().default('0x02000000'),
+    max_results: z.number().int().min(1).max(200).default(20),
+  },
+  async ({ text, encoding, start, end, max_results }) => {
+    try {
+      const needle = encodeSearchText(text, encoding);
+      const startAddr = parseAddr(start);
+      const endAddr = parseAddr(end);
+      const results: number[] = [];
+      const chunk = 4096;
+      for (let a = startAddr; a < endAddr && results.length < max_results; a += chunk) {
+        let data: Buffer;
+        try { data = await readMem(a, Math.min(chunk + needle.length, endAddr - a)); } catch { continue; }
+        let idx = 0;
+        while (idx <= data.length - needle.length && results.length < max_results) {
+          const found = data.indexOf(needle, idx);
+          if (found < 0) break;
+          const matchAddr = a + found;
+          if (results.length === 0 || results[results.length - 1] !== matchAddr) results.push(matchAddr);
+          idx = found + 1;
+        }
+      }
+      const hex = needle.toString('hex');
+      if (results.length === 0) return { content: [{ type: 'text' as const, text: `No matches for "${text}" (${encoding}: ${hex})` }] };
+      return { content: [{ type: 'text' as const, text: `${results.length} match(es) for "${text}" (${encoding}: ${hex}):\n${results.map(a => '0x' + a.toString(16).padStart(8, '0')).join('\n')}` }] };
     } catch (e: any) { return { content: [{ type: 'text' as const, text: `Error: ${e.message}` }], isError: true }; }
   }
 );

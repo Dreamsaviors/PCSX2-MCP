@@ -4,7 +4,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { DebugServerClient } from '../dist/debug-server-client.js';
-import { EmulatorLauncher, validateElf } from '../dist/emulator-launcher.js';
+import { EmulatorLauncher, validateDiscImage, validateElf } from '../dist/emulator-launcher.js';
 import { debugServer } from './fixtures.mjs';
 
 const operation = (active = true, reason = '') => ({ ok: true, session: 1, operation_id: 1, active,
@@ -95,4 +95,28 @@ test('launcher validates a MIPS ELF identity and rejects invalid files without s
   await assert.rejects(launcher.launch({ executable: process.execPath, elf: filename }), /MIPS ELF/);
   await assert.rejects(launcher.stop(), /No emulator owned/);
   await assert.rejects(launcher.launch({ executable: 'relative', elf: filename }), /absolute/);
+});
+
+test('launcher validates retail PS2 disc images and launch option combinations', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pcsx2-iso-test-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const isoPath = path.join(directory, 'game.iso');
+  await fs.writeFile(isoPath, Buffer.alloc(2048));
+  const disc = await validateDiscImage(isoPath);
+  assert.equal(disc.disc_extension, '.iso');
+  assert.equal(disc.disc_size, 2048);
+
+  const badExt = path.join(directory, 'game.txt');
+  await fs.writeFile(badExt, 'not an iso');
+  await assert.rejects(validateDiscImage(badExt), /Unsupported disc image extension/);
+
+  const emptyIso = path.join(directory, 'empty.iso');
+  await fs.writeFile(emptyIso, '');
+  await assert.rejects(validateDiscImage(emptyIso), /non-empty regular file/);
+
+  const launcher = new EmulatorLauncher();
+  await assert.rejects(launcher.launch({ executable: process.execPath }), /Provide exactly one of elf or iso/);
+  await assert.rejects(launcher.launch({ executable: process.execPath, elf: isoPath, iso: isoPath }), /Provide exactly one of elf or iso/);
+  await assert.rejects(launcher.launch({ executable: process.execPath, iso: isoPath, stateSlot: 0, stateFile: isoPath }), /at most one of state_slot or state_file/);
+  await assert.rejects(launcher.launch({ executable: process.execPath, iso: isoPath, stateFile: 'relative.p2s' }), /state_file must be an absolute path/);
 });
